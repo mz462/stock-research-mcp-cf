@@ -18,13 +18,7 @@
 			}
 		]
 	},
-	"kv_namespaces": [
-		{
-			"binding": "CACHE",
-			"id": ""
-		}
-	],
-	"observability": {
+		"observability": {
 		"enabled": true
 	}
 }
