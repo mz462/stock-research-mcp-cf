@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { AlphaVantageClient } from "./services/alpha-vantage";
 import { FinnhubClient } from "./services/finnhub";
+import { AlpacaClient, TradingError, RiskLimitError } from "./services/alpaca";
 import { getOrFetch, CACHE_TTL } from "./services/cache";
 import {
 	calculateSMA,
@@ -21,6 +22,9 @@ interface Env {
 	CACHE?: KVNamespace;
 	ALPHA_VANTAGE_API_KEY: string;
 	FINNHUB_API_KEY: string;
+	ALPACA_API_KEY?: string;
+	ALPACA_SECRET_KEY?: string;
+	ALPACA_PAPER?: string; // "true" or "false"
 }
 
 export class StockResearchMCP extends McpAgent<Env> {
@@ -31,10 +35,20 @@ export class StockResearchMCP extends McpAgent<Env> {
 
 	private av!: AlphaVantageClient;
 	private finnhub!: FinnhubClient;
+	private alpaca?: AlpacaClient;
 
 	async init() {
 		this.av = new AlphaVantageClient(this.env.ALPHA_VANTAGE_API_KEY);
 		this.finnhub = new FinnhubClient(this.env.FINNHUB_API_KEY);
+
+		// Initialize Alpaca if keys are configured
+		if (this.env.ALPACA_API_KEY && this.env.ALPACA_SECRET_KEY) {
+			this.alpaca = new AlpacaClient({
+				apiKey: this.env.ALPACA_API_KEY,
+				secretKey: this.env.ALPACA_SECRET_KEY,
+				paper: this.env.ALPACA_PAPER !== "false",
+			});
+		}
 
 		this.registerMarketDataTools();
 		this.registerCompanyTools();
@@ -42,6 +56,7 @@ export class StockResearchMCP extends McpAgent<Env> {
 		this.registerSentimentTools();
 		this.registerTechnicalTools();
 		this.registerMacroTools();
+		this.registerTradingTools();
 	}
 
 	private registerMarketDataTools() {
@@ -937,6 +952,718 @@ export class StockResearchMCP extends McpAgent<Env> {
 
 			return {
 				content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+			};
+		});
+	}
+
+	private registerTradingTools() {
+		// get_trading_account tool
+		this.server.tool("get_trading_account", {}, async () => {
+			if (!this.alpaca) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+						},
+					],
+				};
+			}
+
+			try {
+				const account = await this.alpaca.getAccount();
+				return {
+					content: [{ type: "text", text: JSON.stringify(account, null, 2) }],
+				};
+			} catch (e) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								error: e instanceof Error ? e.message : String(e),
+							}),
+						},
+					],
+				};
+			}
+		});
+
+		// get_positions tool
+		this.server.tool("get_positions", {}, async () => {
+			if (!this.alpaca) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+						},
+					],
+				};
+			}
+
+			try {
+				const positions = await this.alpaca.getPositions();
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify(
+								{
+									positions,
+									count: positions.length,
+									paper: this.alpaca.isPaper(),
+								},
+								null,
+								2,
+							),
+						},
+					],
+				};
+			} catch (e) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								error: e instanceof Error ? e.message : String(e),
+							}),
+						},
+					],
+				};
+			}
+		});
+
+		// get_position tool
+		this.server.tool(
+			"get_position",
+			{ symbol: z.string().describe("Stock symbol (e.g., 'AAPL')") },
+			async ({ symbol }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const position = await this.alpaca.getPosition(symbol);
+					if (position) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: JSON.stringify(
+										{ position, paper: this.alpaca.isPaper() },
+										null,
+										2,
+									),
+								},
+							],
+						};
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									position: null,
+									message: `No position in ${symbol.toUpperCase()}`,
+								}),
+							},
+						],
+					};
+				} catch (e) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// place_market_order tool
+		this.server.tool(
+			"place_market_order",
+			{
+				symbol: z.string().describe("Stock symbol (e.g., 'AAPL')"),
+				qty: z.number().describe("Number of shares to trade"),
+				side: z.enum(["buy", "sell"]).describe("'buy' or 'sell'"),
+				time_in_force: z
+					.enum(["day", "gtc", "ioc", "fok"])
+					.default("day")
+					.describe("Order duration"),
+			},
+			async ({ symbol, qty, side, time_in_force }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const order = await this.alpaca.placeMarketOrder(
+						symbol,
+						qty,
+						side,
+						time_in_force,
+					);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{
+										order,
+										paper: this.alpaca.isPaper(),
+										warning: this.alpaca.isPaper()
+											? "PAPER TRADING"
+											: "LIVE TRADING",
+									},
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					const errorType =
+						e instanceof RiskLimitError ? "risk_limit" : "trading_error";
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+									type: errorType,
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// place_limit_order tool
+		this.server.tool(
+			"place_limit_order",
+			{
+				symbol: z.string().describe("Stock symbol"),
+				qty: z.number().describe("Number of shares"),
+				side: z.enum(["buy", "sell"]),
+				limit_price: z.number().describe("Limit price"),
+				time_in_force: z.enum(["day", "gtc", "ioc", "fok"]).default("day"),
+			},
+			async ({ symbol, qty, side, limit_price, time_in_force }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const order = await this.alpaca.placeLimitOrder(
+						symbol,
+						qty,
+						side,
+						limit_price,
+						time_in_force,
+					);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{
+										order,
+										paper: this.alpaca.isPaper(),
+										warning: this.alpaca.isPaper()
+											? "PAPER TRADING"
+											: "LIVE TRADING",
+									},
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					const errorType =
+						e instanceof RiskLimitError ? "risk_limit" : "trading_error";
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+									type: errorType,
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// place_stop_order tool
+		this.server.tool(
+			"place_stop_order",
+			{
+				symbol: z.string().describe("Stock symbol"),
+				qty: z.number().describe("Number of shares"),
+				side: z.enum(["buy", "sell"]),
+				stop_price: z.number().describe("Stop trigger price"),
+				time_in_force: z.enum(["day", "gtc"]).default("day"),
+			},
+			async ({ symbol, qty, side, stop_price, time_in_force }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const order = await this.alpaca.placeStopOrder(
+						symbol,
+						qty,
+						side,
+						stop_price,
+						time_in_force,
+					);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{
+										order,
+										paper: this.alpaca.isPaper(),
+										warning: this.alpaca.isPaper()
+											? "PAPER TRADING"
+											: "LIVE TRADING",
+									},
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// place_stop_limit_order tool
+		this.server.tool(
+			"place_stop_limit_order",
+			{
+				symbol: z.string().describe("Stock symbol"),
+				qty: z.number().describe("Number of shares"),
+				side: z.enum(["buy", "sell"]),
+				stop_price: z.number().describe("Stop trigger price"),
+				limit_price: z.number().describe("Limit price after trigger"),
+				time_in_force: z.enum(["day", "gtc"]).default("day"),
+			},
+			async ({ symbol, qty, side, stop_price, limit_price, time_in_force }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const order = await this.alpaca.placeStopLimitOrder(
+						symbol,
+						qty,
+						side,
+						stop_price,
+						limit_price,
+						time_in_force,
+					);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{
+										order,
+										paper: this.alpaca.isPaper(),
+										warning: this.alpaca.isPaper()
+											? "PAPER TRADING"
+											: "LIVE TRADING",
+									},
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// get_order tool
+		this.server.tool(
+			"get_order",
+			{ order_id: z.string().describe("The order ID") },
+			async ({ order_id }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const order = await this.alpaca.getOrder(order_id);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{ order, paper: this.alpaca.isPaper() },
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// get_orders tool
+		this.server.tool(
+			"get_orders",
+			{
+				status: z
+					.enum(["open", "closed", "all"])
+					.default("open")
+					.describe("Filter by status"),
+				limit: z.number().default(50).describe("Max orders to return"),
+				symbol: z.string().optional().describe("Filter by symbol"),
+			},
+			async ({ status, limit, symbol }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const orders = await this.alpaca.getOrders(status, limit, symbol);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{
+										orders,
+										count: orders.length,
+										paper: this.alpaca.isPaper(),
+									},
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// cancel_order tool
+		this.server.tool(
+			"cancel_order",
+			{ order_id: z.string().describe("The order ID to cancel") },
+			async ({ order_id }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const result = await this.alpaca.cancelOrder(order_id);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{ ...result, paper: this.alpaca.isPaper() },
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// cancel_all_orders tool
+		this.server.tool("cancel_all_orders", {}, async () => {
+			if (!this.alpaca) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+						},
+					],
+				};
+			}
+
+			try {
+				const result = await this.alpaca.cancelAllOrders();
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify(
+								{
+									...result,
+									paper: this.alpaca.isPaper(),
+									warning: "All open orders have been cancelled",
+								},
+								null,
+								2,
+							),
+						},
+					],
+				};
+			} catch (e) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								error: e instanceof Error ? e.message : String(e),
+							}),
+						},
+					],
+				};
+			}
+		});
+
+		// close_position tool
+		this.server.tool(
+			"close_position",
+			{ symbol: z.string().describe("Symbol to close position for") },
+			async ({ symbol }) => {
+				if (!this.alpaca) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+							},
+						],
+					};
+				}
+
+				try {
+					const order = await this.alpaca.closePosition(symbol);
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{
+										order,
+										paper: this.alpaca.isPaper(),
+										warning: this.alpaca.isPaper()
+											? "PAPER TRADING"
+											: "LIVE TRADING",
+									},
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (e) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify({
+									error: e instanceof Error ? e.message : String(e),
+								}),
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// close_all_positions tool
+		this.server.tool("close_all_positions", {}, async () => {
+			if (!this.alpaca) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({ error: "Alpaca API keys not configured" }),
+						},
+					],
+				};
+			}
+
+			try {
+				const result = await this.alpaca.closeAllPositions();
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify(
+								{
+									...result,
+									paper: this.alpaca.isPaper(),
+									warning: `ALL POSITIONS CLOSED - ${this.alpaca.isPaper() ? "PAPER TRADING" : "LIVE TRADING"}`,
+								},
+								null,
+								2,
+							),
+						},
+					],
+				};
+			} catch (e) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								error: e instanceof Error ? e.message : String(e),
+							}),
+						},
+					],
+				};
+			}
+		});
+
+		// get_trading_config tool
+		this.server.tool("get_trading_config", {}, async () => {
+			if (!this.alpaca) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								api_configured: false,
+								message: "Alpaca API keys not configured",
+							}),
+						},
+					],
+				};
+			}
+
+			const config = this.alpaca.getConfig();
+			return {
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({ ...config, api_configured: true }, null, 2),
+					},
+				],
 			};
 		});
 	}
